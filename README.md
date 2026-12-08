@@ -1,5 +1,7 @@
 # JARVIS
 
+This Windows desktop edition builds on [Akrom Rustamov’s JARVIS](https://github.com/RustamovAkrom/JARVIS). It adds an animated wake/sleep curtain and briefly buffers microphone audio locally during wake-word detection so the start of a spoken command can carry through activation.
+
 <p align="center">
   <img src="assets/images/banner.png" alt="JARVIS desktop AI assistant" width="100%">
 </p>

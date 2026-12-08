@@ -855,6 +855,7 @@ class JarvisLive:
         # A clap-launch is an explicit activation, so start awake even when
         # wake-word mode is normally configured to start asleep.
         self._awake = not self._wake_enabled or self._clap_launch
+        self._wake_reason = ""
         self._wake_detector: WakeWordDetector | None = None
         self._clap_detector = None
         self._wake_sleep_timeout = WAKE_SLEEP_TIMEOUT
@@ -964,7 +965,15 @@ class JarvisLive:
             return
         if self._awake:
             return
+        self._wake_reason = reason
         self._awake = True
+        self.ui.set_wake_visual(True)
+        if reason == "double clap" and self.session:
+            if not self._briefing_sent and get_brief_enabled():
+                self._briefing_sent = True
+                self._loop.create_task(self._send_startup_briefing())
+            else:
+                self._loop.create_task(self._send_clap_welcome())
         self._last_user_speech = time.monotonic()  # start the auto-sleep clock now
         if not self.ui.muted:
             self.ui.set_state("LISTENING")
@@ -974,6 +983,8 @@ class JarvisLive:
         if not self._awake:
             return
         self._awake = False
+        self._wake_reason = ""
+        self.ui.set_wake_visual(False)
         self.set_speaking(False)
         self.ui.set_state("SLEEPING")
         self.ui.write_log(f"SYS: Sleeping — {reason}. Say 'Hey Jarvis' to wake me.")
@@ -1378,6 +1389,8 @@ class JarvisLive:
             # without having to say the wake word first.
             if self._wake_enabled and not self._awake:
                 self._awake = True
+                self._wake_reason = "push to talk"
+                self.ui.set_wake_visual(True)
                 self._last_user_speech = time.monotonic()
         # Releasing the key ends the turn. On Live the server works that out from
         # the audio; a local pipeline has no server, so the release IS the
@@ -1727,6 +1740,12 @@ class JarvisLive:
         )
 
         parts = [time_ctx, identity_ctx, task_engine_ctx, project_ctx, lecture_ctx]
+        if self._wake_enabled:
+            parts.append(
+                "[WAKE PHRASE] If the user's utterance is only Hey Jarvis, respond "
+                "with one short welcome in your usual voice. If the same utterance "
+                "includes a request, handle it directly without a welcome.\n"
+            )
         try:
             from core.situation import lines as _situation_lines
             _current_situation = _situation_lines()
@@ -2466,6 +2485,17 @@ class JarvisLive:
         print("[JARVIS] 🎤 Mic started")
         loop = asyncio.get_event_loop()
         queue_drop_stats = {"count": 0, "last_report": 0.0}
+        from collections import deque
+
+        # The detector runs asynchronously. Retain a short tail so speech
+        # immediately after the trigger can survive the handoff.
+        wake_audio = deque(maxlen=SEND_SAMPLE_RATE // CHUNK_SIZE + 1)
+
+        def send_frame(data):
+            loop.call_soon_threadsafe(
+                _enqueue_live_audio,
+                {"data": data, "mime_type": f"audio/pcm;rate={SEND_SAMPLE_RATE}"},
+            )
 
         def _enqueue_live_audio(message):
             """Keep the live queue current without leaking QueueFull callbacks."""
@@ -2502,6 +2532,7 @@ class JarvisLive:
 
         def callback(indata, frames, time_info, status):
             if self.ui.auth_locked or self._inputlock.is_held():
+                wake_audio.clear()
                 return
             # Keep the HUD's microphone meter tied to the actual input even
             # when speech is being gated from Gemini (wake-word sleep, JARVIS
@@ -2514,13 +2545,16 @@ class JarvisLive:
                     pass
 
             # ── Wake-word gate ───────────────────────────────────────────────
-            # While asleep, the mic audio NEVER goes to Gemini (nothing is
-            # streamed, so JARVIS can't respond to speech not addressed to it and
-            # nothing leaves the machine). Frames are instead handed to the local
+            # While asleep, frames stay local. A recognized wake phrase can
+            # release the short handoff buffer. Frames are handed to the local
             # detector, which runs its model in ITS OWN thread — the cost here is
             # only a queue push, so the audio path is never slowed. When wake word
             # is off (default) or we're awake, this is a single boolean check.
             if self._wake_enabled and not self._awake:
+                if self.ui.muted or self._phone_active or self._ptt_enabled:
+                    wake_audio.clear()
+                else:
+                    wake_audio.append(indata.tobytes())
                 det = self._wake_detector
                 if det is not None:
                     det.feed(indata)
@@ -2582,14 +2616,11 @@ class JarvisLive:
                 return
 
             if not self.ui.muted and not self._phone_active:
-                data = indata.tobytes()
-                loop.call_soon_threadsafe(
-                    _enqueue_live_audio,
-                    {
-                        "data": data,
-                        "mime_type": f"audio/pcm;rate={SEND_SAMPLE_RATE}",
-                    },
-                )
+                if self._wake_reason == "wake word":
+                    for frame in wake_audio:
+                        send_frame(frame)
+                send_frame(indata.tobytes())
+            wake_audio.clear()
 
         try:
 
@@ -3106,7 +3137,7 @@ class JarvisLive:
         language = value("language")
         name = value("name")
         prompt = (
-            "JARVIS has just been opened by the user's double-clap activation. "
+            "The user has just activated JARVIS with a double clap. "
             "Give a concise, natural welcome and say you are ready. Do not call tools, "
             "do not mention the activation mechanism, and keep it to one sentence."
         )
@@ -4178,20 +4209,10 @@ class JarvisLive:
                     # until the user says "Hey Jarvis" or taps wake in the UI.
                     if self._wake_enabled:
                         self._ensure_wake_detector()
-                        if self._clap_launch:
-                            self._awake = True
-                            self.ui.set_state("LISTENING")
-                            self.ui.write_log("SYS: JARVIS online — activated by double clap.")
-                        else:
-                            self._awake = False
-                            self.ui.set_state("SLEEPING")
-                            self.ui.write_log(
-                                "SYS: JARVIS online — sleeping. Say 'Hey Jarvis' to wake me."
-                            )
                     else:
                         self._awake = True
-                        self.ui.set_state("LISTENING")
-                        self.ui.write_log("SYS: JARVIS online.")
+                    self.ui.set_wake_visual(self._awake)
+                    self.ui.set_state("LISTENING" if self._awake else "SLEEPING")
                     print("[LiveDiag][GATES] Gate state initialized.")
 
                     try:

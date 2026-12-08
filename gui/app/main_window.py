@@ -7609,11 +7609,74 @@ class UpdatePanel(QWidget):
         self._service.apply_and_restart()
 
 
+class WakeCurtain(QWidget):
+    """Animate standby over the central widget without delaying input."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.progress = 0.0
+        self.first_wake = True
+        self.awake = None
+        self.animation = QVariantAnimation(self)
+        self.animation.valueChanged.connect(self._update_progress)
+        self.animation.finished.connect(self._finish)
+        self.hide()
+
+    def set_awake(self, awake):
+        if awake == self.awake:
+            return
+        initial = self.awake is None
+        self.awake = awake
+        self.animation.stop()
+        progress = self.progress
+        self.setGeometry(self.parentWidget().rect())
+        self.raise_()
+        self.show()
+        if initial and not awake:
+            return
+        duration = (2000 if self.first_wake else 360) if awake else 300
+        if awake:
+            self.first_wake = False
+        self.animation.setDuration(duration)
+        self.animation.setStartValue(progress)
+        self.animation.setEndValue(1.0 if awake else 0.0)
+        self.animation.start()
+
+    def _update_progress(self, value):
+        self.progress = float(value)
+        self.update()
+
+    def _finish(self):
+        if self.awake:
+            self.hide()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        fade = max(0.0, (self.progress - 0.22) / 0.78)
+        painter.fillRect(self.rect(), QColor(0, 0, 0, round(255 * (1 - fade))))
+        if self.awake and 0 < self.progress < 1:
+            center = self.rect().center()
+            radius = max(1, min(self.width(), self.height()) * 0.28)
+            glow = QRadialGradient(float(center.x()), float(center.y()), radius)
+            intensity = min(1.0, self.progress * 5) * (1 - self.progress)
+            glow.setColorAt(0, QColor(255, 34, 77, round(130 * intensity)))
+            glow.setColorAt(0.7, QColor(196, 15, 48, round(60 * intensity)))
+            glow.setColorAt(1, QColor(196, 15, 48, 0))
+            painter.fillRect(self.rect(), glow)
+            outline = max(0.0, 1 - abs(self.progress - 0.34) / 0.24)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(QColor(255, 50, 91, round(190 * outline)), 1.5))
+            hud_radius = radius * 0.58
+            painter.drawEllipse(QPointF(center), hud_radius, hud_radius)
+
+
 class MainWindow(QMainWindow):
     _log_sig = pyqtSignal(str)
     _chat_log_sig = pyqtSignal(str, str)  # transcript text, originating chat ID
     _project_open_sig = pyqtSignal(str, str)
     _state_sig = pyqtSignal(str)
+    _wake_visual_sig = pyqtSignal(bool)
     _content_sig = pyqtSignal(str, str, str)  # (title, text, stable update key)
     _reconfig_sig = pyqtSignal()  # trigger setup overlay from any thread
     _camera_sig = pyqtSignal(bytes)  # show camera frame preview (small overlay)
@@ -7772,8 +7835,9 @@ class MainWindow(QMainWindow):
 
         # Apply the saved UI colour BEFORE panels/stylesheets are built
         _ui_color = (_cfg.get("ui_color") or "").strip()
-        if _ui_color and _ui_color.lower() != DEFAULT_UI_COLOR:
-            apply_ui_accent(_ui_color)
+        if not _ui_color or _ui_color.lower() == DEFAULT_UI_COLOR:
+            _ui_color = "#d42349"
+        apply_ui_accent(_ui_color)
 
         self.setWindowTitle(f"{_display} — {APP_VERSION}")
         from memory.config_manager import get_ui_opacity
@@ -7840,6 +7904,8 @@ class MainWindow(QMainWindow):
 
         central = _GalaxyBG()
         self.setCentralWidget(central)
+        self._wake_curtain = WakeCurtain(central)
+        self._wake_visual_sig.connect(self._wake_curtain.set_awake)
 
         root = QVBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
@@ -9629,6 +9695,8 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         self._update_adaptive_chrome()
         cw = self.centralWidget()
+        if hasattr(self, "_wake_curtain"):
+            self._wake_curtain.setGeometry(cw.rect())
         if self._overlay and self._overlay.isVisible():
             ow, oh = 460, 390
             self._overlay.setGeometry(
@@ -19001,6 +19069,9 @@ class JarvisUI:
         report = str(task.get("report") or task.get("result") or task.get("error") or "")
         if report:
             self.show_content(str(task.get("title") or "Task Report"), report, key=f"task:{task_id}")
+
+    def set_wake_visual(self, awake: bool):
+        self._win._wake_visual_sig.emit(awake)
 
     def set_state(self, state: str):
         self._win._state_sig.emit(state)
